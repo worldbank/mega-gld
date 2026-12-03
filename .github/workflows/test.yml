@@ -21,11 +21,13 @@ jobs:
       - name: Install system dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y libcurl4-openssl-dev
+          sudo apt-get install -y libcurl4-openssl-dev libssl-dev libxml2-dev \
+            libfontconfig1-dev libfreetype6-dev libharfbuzz-dev libfribidi-dev \
+            libpng-dev libtiff-dev libjpeg-dev libwebp-dev
 
       - name: Install R packages
         run: |
-          install.packages(c("testthat", "tibble", "dplyr", "purrr", "readr", "readxl", "haven", "zip", "stringr", "withr", "httr", "jsonlite", "sparklyr"))
+          install.packages(c("testthat", "tibble", "dplyr", "purrr", "readr", "readxl", "haven", "zip", "stringr", "withr", "httr", "jsonlite", "sparklyr", "reticulate", "R.utils", "officer"))
         shell: Rscript {0}
 
       - name: Run tests
