@@ -36,7 +36,7 @@ identify_changes <- function(metadata_df) {
   # AND table_version is 1 (only process first version)
   change_keys <- metadata_df %>%
     filter(
-      stacking == 1 & (
+      stacking & (
         # Case 1: Needs to go into the ALL table
         is.na(stacked_all_table_version) | 
         
