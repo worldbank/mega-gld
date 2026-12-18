@@ -6,26 +6,20 @@ suppressPackageStartupMessages({
 
 # COMMAND ----------
 
-# MAGIC %run "../../helpers/stacking_functions"
+# MAGIC %run "../../helpers/tools_functions"
 
 # COMMAND ----------
 
-# MAGIC %run "../../helpers/stacking_schema"
-
-# COMMAND ----------
-
-if (!exists("validate_metadata_inputs")) {
+if (!exists("reset_stacked_versions")) {
   repo_root <- normalizePath(file.path("..", ".."), mustWork = TRUE)
   withr::local_dir(repo_root)
-  source(file.path(repo_root, "helpers", "stacking_functions.r"))
-  source(file.path(repo_root, "helpers", "stacking_schema.r"))
+  source(file.path(repo_root, "helpers", "tools_functions.r"))
 }
 
 # COMMAND ----------
 
 # Most tests use plain R data frames and run anywhere (CI, local, Databricks).
-# Tests for align_dataframe_to_schema require a live Spark connection and are
-# skipped automatically when one is not available.
+# Spark conversion and migration tests skip when no connection is available.
 
 # Define the constant used inside identify_changes
 OFFICIAL_CLASS <- "Official Use"
@@ -318,6 +312,72 @@ test_that("build_update_list handles empty input", {
 # COMMAND ----------
 
 # =============================================================================
+# Test shared conversion rules without Spark
+# =============================================================================
+
+test_that("missing tokens are lowercase only, with no trimming of surviving text or keys", {
+  missing <- missing_token_sql("`code`")
+  expect_match(missing, "`code` IS NULL", fixed = TRUE)
+  expect_match(missing, "trim(`code`) RLIKE", fixed = TRUE)
+  expect_match(missing, "[.][a-z]?", fixed = TRUE)
+  text <- conversion_sql("code", "StringType", "string")
+  expect_match(text, missing, fixed = TRUE)
+  expect_match(text, "THEN NULL ELSE `code` END", fixed = TRUE)
+  expect_null(invalid_condition_sql("code", "StringType", "string"))
+  for (key in c("countrycode", "survname", "quarter", "year")) {
+    expect_identical(conversion_sql(key, "StringType", "string"), paste0("`", key, "`"))
+  }
+})
+
+test_that("numeric conversions share validity tests and do not truncate or overflow", {
+  for (src in c("StringType", "DoubleType", "FloatType")) {
+    for (target in c("integer", "double")) {
+      value <- conversion_sql("x", src, target)
+      invalid <- invalid_condition_sql("x", src, target)
+      for (fragment in c("isnan(", "CAST('Infinity' AS DOUBLE)",
+                         if (target == "integer") c("floor(", "BETWEEN -2147483648 AND 2147483647"),
+                         if (src == "StringType") "try_cast(trim(`x`) AS DOUBLE)")) {
+        expect_match(value, fragment, fixed = TRUE)
+        expect_match(invalid, fragment, fixed = TRUE)
+      }
+      expect_match(invalid, paste("NOT", missing_value_sql("`x`", src)), fixed = TRUE)
+      if (target == "integer") expect_match(value, "AS INT) ELSE NULL", fixed = TRUE)
+    }
+  }
+})
+
+test_that("floating codes lose only the integral suffix and warn on fractional values", {
+  for (src in c("FloatType", "DoubleType")) {
+    rule <- conversion_rule("subnatid1", src, "string")
+    expect_match(rule$value, "isnan(`subnatid1`)", fixed = TRUE)
+    expect_match(rule$value, "AS BIGINT) AS STRING)", fixed = TRUE)
+    expect_match(rule$value, "ELSE CAST(`subnatid1` AS STRING)", fixed = TRUE)
+    expect_match(rule$value, ">= 9223372036854775808D", fixed = TRUE)
+    expect_match(rule$non_integral, "floor(", fixed = TRUE)
+    expect_null(rule$invalid)
+  }
+})
+
+test_that("integer narrowing is checked; safe casts and missing columns need no diagnostic", {
+  for (target in c("integer", "double", "string")) {
+    expect_identical(conversion_sql("x", NA_character_, target), sprintf("CAST(NULL AS %s)", toupper(target)))
+    for (src in c("ByteType", "ShortType", "IntegerType", "LongType", "BooleanType")) {
+      if (src == "LongType" && target == "integer") {
+        for (expr in c(conversion_sql("x", src, target), invalid_condition_sql("x", src, target))) {
+          expect_match(expr, "`x` BETWEEN -2147483648 AND 2147483647", fixed = TRUE)
+        }
+      } else {
+        expect_identical(conversion_sql("x", src, target), sprintf("CAST(`x` AS %s)", toupper(target)))
+        expect_null(invalid_condition_sql("x", src, target))
+      }
+    }
+  }
+  expect_error(conversion_sql("x", "DateType", "integer"), "Unsupported Spark source type")
+})
+
+# COMMAND ----------
+
+# =============================================================================
 # Test align_dataframe_to_schema function
 # These tests require a live Spark connection (sc) and are skipped in CI.
 # =============================================================================
@@ -391,13 +451,77 @@ test_that("align_dataframe_to_schema preserves dynamic columns", {
   expect_equal(aligned_df$subnatid1[1], "Region1")
 })
 
+test_that("ANSI conversion preserves codes and counts invalid text separately from missing", {
+  skip_if(!exists("sc"), "Spark connection (sc) required")
+  DBI::dbExecute(sc, "SET spark.sql.ansi.enabled=true")
+  values <- c("", " ", ".", ".a", ".z", " 12 ", "12.0", "12.5", "0100", "C", "3 - Southeast", "NA")
+  src <- copy_to(sc, data.frame(
+    idx = seq_along(values), i = values, d = values, industrycat_isic_year = values, subnatid1 = values
+  ), "test_cast_text", overwrite = TRUE)
+  schema <- get_gld_schema()["industrycat_isic_year"]
+  schema <- c(schema, list(idx = "integer", i = "integer", d = "double", quarter = "string"))
+  stats <- check_conversions(src, schema)
+  integer_stats <- filter(stats, column_name == "i")
+  expect_equal(integer_stats$n_rows, 12)
+  expect_equal(integer_stats$n_missing_tokens, 5)
+  expect_equal(integer_stats$n_invalid, 4)
+  expect_setequal(integer_stats$example_values[[1]], c("12.5 (1)", "C (1)", "3 - Southeast (1)", "NA (1)"))
+  expect_equal(stats$n_invalid[stats$column_name == "d"], 3)
+  result <- align_dataframe_to_schema(src, schema, "TST", "LFS", "NA")
+  out <- result$aligned_df %>% arrange(idx) %>% collect()
+  expect_equal(out$i, c(rep(NA_integer_, 5), 12L, 12L, NA_integer_, 100L, rep(NA_integer_, 3)))
+  expect_equal(out$d, c(rep(NA_real_, 5), 12, 12, 12.5, 100, rep(NA_real_, 3)))
+  expect_equal(out$industrycat_isic_year, c(rep(NA_character_, 5), values[6:12]))
+  expect_equal(out$subnatid1, out$industrycat_isic_year)
+  expect_equal(out$quarter, rep("NA", 12))
+})
+
+test_that("ANSI conversion handles NaN, infinity, fractional codes and INT overflow", {
+  skip_if(!exists("sc"), "Spark connection (sc) required")
+  DBI::dbExecute(sc, "SET spark.sql.ansi.enabled=true")
+  src <- sparklyr::sdf_sql(sc, paste(
+    "SELECT idx, x AS i, x AS d, x AS educat_isced, x AS gaul_adm1_code, y AS long_i FROM VALUES",
+    "(1, 100D, 2147483647L), (2, 12.5D, 2147483648L), (3, CAST('NaN' AS DOUBLE), -2147483649L),",
+    "(4, NULL, NULL), (5, CAST('Infinity' AS DOUBLE), 0L), (6, CAST('-Infinity' AS DOUBLE), 0L),",
+    "(7, 2147483648D, 0L), (8, 1E20D, 0L) AS t(idx, x, y)"
+  ))
+  schema <- c(get_gld_schema()["educat_isced"],
+              list(idx = "integer", i = "integer", d = "double", long_i = "integer"))
+  stats <- check_conversions(src, schema)
+  expect_equal(stats$n_invalid[match(c("i", "d", "long_i"), stats$column_name)], c(5, 2, 2))
+  expect_equal(stats$n_missing_tokens[stats$column_name == "i"], 2)
+  codes <- filter(stats, column_name == "educat_isced")
+  expect_equal(codes$n_non_integral_in_string, 3)
+  expect_true("12.5 (1)" %in% codes$example_values[[1]])
+  result <- align_dataframe_to_schema(src, schema, NULL, NULL, NULL)
+  out <- result$aligned_df %>% arrange(idx) %>% collect()
+  expect_equal(out$i, c(100L, rep(NA_integer_, 7)))
+  expect_equal(out$d, c(100, 12.5, rep(NA_real_, 4), 2147483648, 1e20))
+  expect_equal(out$educat_isced, c("100", "12.5", NA, NA, "Infinity", "-Infinity",
+                                    "2147483648", "100000000000000000000"))
+  expect_equal(out$gaul_adm1_code, out$educat_isced)
+  expect_equal(out$long_i, c(2147483647L, rep(NA_integer_, 3), rep(0L, 4)))
+})
+
+test_that("conversion examples are capped at 20 distinct values, most frequent first", {
+  skip_if(!exists("sc"), "Spark connection (sc) required")
+  DBI::dbExecute(sc, "SET spark.sql.ansi.enabled=true")
+  src <- copy_to(sc, data.frame(i = c(letters, "z", "z", ".Z", " .z ", "\t.a\t")),
+                 "test_cast_examples", overwrite = TRUE)
+  stats <- check_conversions(src, list(i = "integer"))
+  expect_equal(stats$n_missing_tokens, 2)
+  expect_equal(stats$n_invalid, 29)
+  expect_length(stats$example_values[[1]], 20)
+  expect_equal(stats$example_values[[1]][1], "z (3)")
+})
+
 # COMMAND ----------
 
 # =============================================================================
 # Test remove_records_to_update function
 # =============================================================================
 
-test_that("remove_records_to_update preserves dynamic columns of records not being updated", {
+test_that("keep_existing_records preserves dynamic columns of records not being updated", {
   expected_cols <- c("countrycode", "year", "survname", "quarter", "hhid")
 
   existing <- data.frame(
@@ -412,7 +536,7 @@ test_that("remove_records_to_update preserves dynamic columns of records not bei
     stringsAsFactors = FALSE
   )
 
-  cleaned <- remove_records_to_update(existing, change_keys, expected_cols)
+  cleaned <- keep_existing_records(existing, change_keys, expected_cols)
 
   expect_equal(nrow(cleaned), 1)
   expect_equal(cleaned$countrycode, "AAA")
@@ -421,7 +545,7 @@ test_that("remove_records_to_update preserves dynamic columns of records not bei
   expect_equal(cleaned$gaul_adm1_code, "111")
 })
 
-test_that("remove_records_to_update drops non-schema, non-dynamic columns", {
+test_that("keep_existing_records drops non-schema, non-dynamic columns", {
   expected_cols <- c("countrycode", "year", "survname", "quarter", "hhid")
 
   existing <- data.frame(
@@ -434,12 +558,12 @@ test_that("remove_records_to_update drops non-schema, non-dynamic columns", {
     stringsAsFactors = FALSE
   )
 
-  cleaned <- remove_records_to_update(existing, change_keys, expected_cols)
+  cleaned <- keep_existing_records(existing, change_keys, expected_cols)
 
   expect_equal(names(cleaned), c(expected_cols, "subnatid1"))
 })
 
-test_that("remove_records_to_update works when the table has no dynamic columns", {
+test_that("keep_existing_records works when the table has no dynamic columns", {
   expected_cols <- c("countrycode", "year", "survname", "quarter", "hhid")
 
   existing <- data.frame(
@@ -451,10 +575,111 @@ test_that("remove_records_to_update works when the table has no dynamic columns"
     stringsAsFactors = FALSE
   )
 
-  cleaned <- remove_records_to_update(existing, change_keys, expected_cols)
+  cleaned <- keep_existing_records(existing, change_keys, expected_cols)
 
   expect_equal(nrow(cleaned), 0)
   expect_equal(names(cleaned), expected_cols)
+})
+
+test_that("migration guard reports only populated changed columns on retained surveys", {
+  types <- c(educat_isced = "DoubleType", industrycat_isic_year = "IntegerType", hhid = "StringType")
+  changed <- schema_type_differences(types, get_gld_schema())
+  existing <- data.frame(
+    countrycode = c("AAA", "BBB"), year = c(2020L, 2021L), survname = "LFS", quarter = c("NA", "Q1"),
+    educat_isced = c(NA_real_, 1), industrycat_isic_year = c(100L, NA_integer_), hhid = "001"
+  )
+  kept <- keep_existing_records(existing, existing[2, ], names(existing))
+  err <- expect_error(guard_schema_changes(kept, changed$column_name), "set_stacked_version_to_null")
+  expect_match(conditionMessage(err), "industrycat_isic_year: (AAA, 2020, LFS, NA)", fixed = TRUE)
+  expect_false(grepl("educat_isced|BBB|hhid", conditionMessage(err)))
+  kept$industrycat_isic_year <- NA_integer_
+  expect_silent(guard_schema_changes(kept, changed$column_name))
+})
+
+test_that("schema change guard examines only retained rows before normalizing their text", {
+  skip_if(!exists("sc"), "Spark connection (sc) required")
+  DBI::dbExecute(sc, "SET spark.sql.ansi.enabled=true")
+  src <- sparklyr::sdf_sql(sc, paste(
+    "SELECT * FROM VALUES ('AAA', 2020, 'LFS', 'NA', 100, ' 000', '1'),",
+    "('BBB', 2021, 'LFS', 'Q1', NULL, '.', '.a')",
+    "AS t(countrycode, year, survname, quarter, industrycat_isic_year, hhid, subnatid1)"
+  ))
+  schema <- get_gld_schema()[c("countrycode", "year", "survname", "quarter", "industrycat_isic_year", "hhid")]
+  expect_error(remove_records_to_update(src, filter(src, countrycode == "BBB"), schema),
+               "set_stacked_version_to_null[[:print:][:space:]]*industrycat_isic_year: .AAA, 2020, LFS, NA")
+  kept <- remove_records_to_update(src, filter(src, countrycode == "AAA"), schema)
+  expect_equal(spark_column_types(kept)[["industrycat_isic_year"]], "StringType")
+  out <- collect(kept)
+  expect_equal(out$countrycode, "BBB")
+  expect_true(is.na(out$industrycat_isic_year) && is.na(out$hhid) && is.na(out$subnatid1))
+})
+
+# COMMAND ----------
+
+# =============================================================================
+# Test logging, audit and maintenance without connecting to production
+# =============================================================================
+
+test_that("audit totals and append-only logs distinguish invalid values from warnings", {
+  detail <- tibble::tibble(
+    column_name = c("region", "code", "region"),
+    source_type = c("StringType", "DoubleType", "StringType"),
+    target_type = c("integer", "string", "integer"),
+    n_rows = c(10, 10, 5), n_missing_tokens = c(2, 0, 5),
+    n_invalid = c(3, 0, 0), n_non_integral_in_string = c(0, 1, 0),
+    example_values = list(c("O'Brien (2)", "A\\B (1)"), "1.5 (1)", character())
+  )
+  totals <- summarize_type_audit(detail)
+  expect_equal(totals$string_to_numeric, c(2, 0))
+  expect_equal(totals$surveys_with_invalid, c(1, 0))
+  expect_equal(totals$invalid_rows, c(3, 0))
+  expect_equal(totals$non_integral_in_string, c(0, 1))
+
+  rlang::local_bindings(CAST_LOG_TABLE = "mock_log", .env = environment(log_conversion_issues))
+  writes <- character()
+  local_mocked_bindings(dbExecute = function(sc, sql) {
+    writes <<- c(writes, sql)
+  }, .package = "DBI")
+  item <- list(table_name = "test", country = "TST", year = 2022L, survname = "LFS", quarter = "NA")
+  logged <- suppressMessages(log_conversion_issues(NULL, item, detail[1:2, ]))
+  expect_equal(logged$n_affected, c(3, 1))
+  expect_equal(logged$issue, c("invalid_to_null", "non_integral_in_string"))
+  expect_match(writes, "INSERT INTO mock_log SELECT current_timestamp(), NULL, 'test'", fixed = TRUE)
+  expect_match(writes, "array('O\\'Brien (2)', 'A\\\\B (1)')", fixed = TRUE)
+  expect_equal(nrow(log_conversion_issues(NULL, item, detail[3, ])), 0L)
+  expect_length(writes, 1L)
+})
+
+test_that("version resets preview safely, clone before updating and reject a failed verification", {
+  rlang::local_bindings(TARGET_SCHEMA = "test_schema", METADATA_TABLE = "test_schema.meta",
+                        .env = environment(reset_stacked_versions))
+  rows <- data.frame(filename = "abc", classification = "Official Use",
+                     stacked_all_table_version = 3L, stacked_ouo_table_version = 2L)
+  writes <- character()
+  local_mocked_bindings(
+    dbGetQuery = function(sc, sql) {
+      if (startsWith(sql, "SELECT COUNT")) return(data.frame(n = 1L))
+      rows
+    },
+    dbExecute = function(sc, sql) {
+      writes <<- c(writes, sql)
+    },
+    .package = "DBI"
+  )
+  run <- function(dry_run) {
+    invisible(capture.output(suppressMessages(reset_stacked_versions(NULL, "filenames", "abc", NULL, dry_run))))
+  }
+  expect_error(reset_stacked_versions(NULL, "filenames", NULL, NULL, FALSE), "identifier")
+  expect_error(reset_stacked_versions(NULL, "filenames", "unknown", NULL, FALSE), "Unknown")
+  run(TRUE)
+  expect_length(writes, 0L)
+  expect_error(run(FALSE), "verification failed")
+  expect_length(writes, 2L)
+  expect_match(writes[1], "^CREATE TABLE test_schema[.]_ingestion_metadata_bkp_[0-9]{8}_[0-9]{6} DEEP CLONE test_schema.meta$")
+  expect_equal(writes[2], paste("UPDATE test_schema.meta SET stacked_all_table_version = NULL,",
+                                 "stacked_ouo_table_version = NULL WHERE filename IN ('abc')"))
+  rows$stacked_all_table_version <- rows$stacked_ouo_table_version <- NA_integer_
+  expect_silent(run(FALSE))
 })
 
 # COMMAND ----------
