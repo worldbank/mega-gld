@@ -10,8 +10,8 @@ resources:
       name: GLD_pipeline
       email_notifications:
         on_failure:
-          - mvisintini@worldbank.org
-          - mgronert@worldbank.org
+          - mgronert@worldbankgroup.org
+          - mvisintini@worldbankgroup.org
       max_concurrent_runs: 1
       performance_target: PERFORMANCE_OPTIMIZED
       trigger:
@@ -19,12 +19,29 @@ resources:
         periodic:
           interval: 1
           unit: DAYS
+      job_clusters:
+        - job_cluster_key: gld_job_cluster
+          new_cluster:
+            spark_version: 18.x-scala2.13  # Pinned LTS; change deliberately only
+            node_type_id: Standard_E4d_v4
+            driver_node_type_id: Standard_E4d_v4
+            autoscale: { min_workers: 1, max_workers: 4 }
+            runtime_engine: PHOTON
+            data_security_mode: SINGLE_USER
+            single_user_name: ITSDA-LKHS-DAP-PROD-gld
+            azure_attributes: { first_on_demand: 1, availability: SPOT_WITH_FALLBACK_AZURE, spot_bid_max_price: -1 }
+            init_scripts:
+              - workspace: { destination: /Workspace/Shared/globalcert/globaldatacertificate.sh }
+            spark_env_vars:
+              PYSPARK_PYTHON: /databricks/python3/bin/python3
+              CONVERSATIONALAI_BASE_URL: https://api.worldbank.org/dap/conversationalai?workspace-id=gld
+            custom_tags: { ClusterType: "DAP / MEGA Job Cluster", WorkspaceName: gld }
       tasks:
         - task_key: delta_identification
           notebook_task:
             notebook_path: delta_identification
             source: GIT
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
 
         - task_key: sharepoint_ingestion
           depends_on:
@@ -32,7 +49,7 @@ resources:
           notebook_task:
             notebook_path: /Repos/gld/gld/sharepoint_ingestion
             source: WORKSPACE
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
 
         - task_key: metadata_parsing
           depends_on:
@@ -40,7 +57,7 @@ resources:
           notebook_task:
             notebook_path: metadata_parsing
             source: GIT
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
 
         - task_key: platform_creation
           depends_on:
@@ -48,7 +65,7 @@ resources:
           notebook_task:
             notebook_path: /Repos/gld/gld/platform_creation
             source: WORKSPACE
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
 
         - task_key: incremental_sync
           depends_on:
@@ -56,7 +73,9 @@ resources:
           notebook_task:
             notebook_path: incremental_sync
             source: GIT
-          existing_cluster_id: 0325-175804-46t5j6kj
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
+          job_cluster_key: gld_job_cluster
 
         - task_key: json_creation
           depends_on:
@@ -64,7 +83,7 @@ resources:
           notebook_task:
             notebook_path: json_creation
             source: GIT
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
 
         - task_key: json_publication
           depends_on:
@@ -72,7 +91,12 @@ resources:
           notebook_task:
             notebook_path: json_publication
             source: GIT
-          existing_cluster_id: 0325-175804-46t5j6kj
+          job_cluster_key: gld_job_cluster
+          libraries:
+            - cran: { package: reticulate }
+            - cran: { package: R.utils }
+            - cran: { package: officer }
+            - pypi: { package: pdfplumber }
 
       git_source:
         git_url: https://github.com/worldbank/mega-gld.git

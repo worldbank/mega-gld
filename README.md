@@ -41,8 +41,8 @@ It also computes the `stacking` flag (1 if the table is supposed to be stacked i
 ___
 **incremental_sync:** stacks individual country–year survey tables into the consolidated _gld_harmonized_*_ tables. The script:
 1. Identifies which tables need to be added or updated by comparing `stacking` flags and existing `stacked_*_table_version` values in the __ingestion_metadata_ table.
-2. For each table to be stacked, aligns its columns to the standard schema defined in `helpers/stacking_schema.r` — casting types, filling missing columns with NULL, and carrying over dynamic columns (subnational IDs, GAUL codes).
-3. Removes existing rows for the affected country–year–survey–quarter combinations from the harmonized tables (anti-join), then writes the new data in batches and overwrites the production table atomically.
+2. Checks each source before casting to the [standard schema](helpers/stacking_schema.r). ISIC, ISCO and ISCED codes are text. String targets, including dynamic subnational IDs and GAUL codes, preserve whitespace and leading zeros except for Stata missing tokens (blank, `.`, `.a` through `.z` after trimming), which become NULL. Survey keys are exempt from text cleanup; annual quarters retain the literal `"NA"`. Absent columns are filled with typed NULLs.
+3. Removes rows for affected country–year–survey–quarter combinations (anti-join), normalizes retained rows, then writes new data in batches and atomically overwrites each table receiving data. The Official Use table is not rewritten if there are no Official Use surveys in the batch.
 4. Records the new Databricks Delta table version in the __ingestion_metadata_ table (`stacked_all_table_version`, `stacked_ouo_table_version`), which is later used to construct version statements for publication.
 
 > Example:
@@ -59,6 +59,12 @@ Stacking and the harmonized JSON scripts use the fully qualified `HARMONIZED_ALL
 Changing these destinations does not migrate an existing table. Before running against a new OUO destination, plan the data migration or full rebuild and reconcile the `stacked_ouo_*` metadata with the destination's Delta version history. Incremental sync can exit when metadata reports no changes, or populate only changed surveys in a newly created table.
 
 #### Updating the stacking schema when the data dictionary changes
+
+Before changing a column type, pause the job and run [backup_metadata](tools/backup_metadata.r) with `DRY_RUN <- FALSE`. Run [schema_type_audit](tools/schema_type_audit.r) to compare source and harmonized types and review conversion issues. The audit is read-only unless `WRITE_RESULT <- TRUE`, which overwrites `_schema_type_audit`.
+
+Use [set_stacked_version_to_null](tools/set_stacked_version_to_null.r) in `columns` mode to select stacking surveys with non-missing source values, or `filenames` mode for specific metadata filenames. Review the dry run, including the Official Use count, before setting `DRY_RUN <- FALSE`. Manual metadata updates first deep-clone `_ingestion_metadata`. Resetting versions does not change ingestion or publication flags. Sync stops if a retained survey still has non-NULL data in a column changing type: re-stack the listed surveys from source rather than converting potentially lossy codes.
+
+Numeric conversions accept only finite values and require whole, in-range values for integers. Before the harmonized writes, `_stacking_cast_log` records counts and up to 20 examples per survey and column for invalid values converted to NULL and non-integral numeric codes preserved as strings. Missing tokens are not errors. Counts are per column, so one record can contribute to several issues. Check the job run ID when comparing retries.
 
 When a new column is added to or removed from the GLD data dictionary, the stacking schema must be updated so the harmonized tables reflect the change. The steps depend on whether the column is **static** (fixed name) or **dynamic** (name contains a numeric index).
 

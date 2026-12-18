@@ -38,7 +38,9 @@ CONFIDENTIAL_CLASS <- "Confidential"
 
 # Get schema
 schema <- get_gld_schema()
-expected_cols <- names(schema)
+dbutils.widgets.text("job_run_id", "")
+job_run_id <- dbutils.widgets.get("job_run_id")
+if (!nzchar(job_run_id)) job_run_id <- NA_character_
 
 # COMMAND ----------
 
@@ -95,16 +97,23 @@ message(sprintf(">> Get/create harmonized tables: %.1f sec", difftime(Sys.time()
 
 # Remove records that will be updated using anti-join
 t_step <- Sys.time()
-harmonized_all_cleaned <- remove_records_to_update(harmonized_all, change_keys, expected_cols)
-harmonized_ouo_cleaned <- remove_records_to_update(harmonized_ouo, change_keys, expected_cols)
+harmonized_all_cleaned <- remove_records_to_update(harmonized_all, change_keys, schema)
+harmonized_ouo_cleaned <- remove_records_to_update(harmonized_ouo, change_keys, schema)
 message(sprintf(">> Anti-join cleanup: %.1f sec", difftime(Sys.time(), t_step, units = "secs")))
 
 # COMMAND ----------
 
 # Validate records were removed correctly
 t_step <- Sys.time()
-validate_record_removal(harmonized_all, harmonized_all_cleaned, change_keys, "HARMONIZED_ALL")
-validate_record_removal(harmonized_ouo, harmonized_ouo_cleaned, change_keys, "HARMONIZED_OFFICIAL")
+update_list <- build_update_list(change_keys)
+create_cast_log(sc)
+kept_all <- check_retained_conversions(sc, harmonized_all, change_keys, schema, HARMONIZED_ALL, job_run_id)
+kept_ouo <- NULL
+if (any(vapply(update_list, function(item) isTRUE(item$classification == OFFICIAL_CLASS), logical(1)))) {
+  kept_ouo <- check_retained_conversions(sc, harmonized_ouo, change_keys, schema, HARMONIZED_OFFICIAL, job_run_id)
+}
+validate_record_removal(harmonized_all, harmonized_all_cleaned, change_keys, "HARMONIZED_ALL", kept_all$n_rows)
+validate_record_removal(harmonized_ouo, harmonized_ouo_cleaned, change_keys, "HARMONIZED_OFFICIAL", kept_ouo$n_rows)
 message("✓ Verified no overlapping records remain in cleaned data")
 message(sprintf(">> Validate record removal: %.1f sec", difftime(Sys.time(), t_step, units = "secs")))
 
@@ -112,10 +121,9 @@ message(sprintf(">> Validate record removal: %.1f sec", difftime(Sys.time(), t_s
 
 # Process tables that need updating
 t_step <- Sys.time()
-update_list <- build_update_list(change_keys)
-
 all_dfs <- list()
 ouo_dfs <- list()
+cast_issues <- vector("list", length(update_list))
 
 for (i in seq_along(update_list)) {
   item <- update_list[[i]]
@@ -132,7 +140,10 @@ for (i in seq_along(update_list)) {
 
   src_df <- tbl(sc, paste0(CSC_SCHEMA, ".", tbl_name))
 
-  result <- align_dataframe_to_schema(src_df, schema, country_val, survey_val, quarter_val)
+  source_types <- spark_column_types(src_df)
+  detail <- check_conversions(src_df, schema, source_types)
+  cast_issues[[i]] <- log_conversion_issues(sc, item, detail, job_run_id)
+  result <- align_dataframe_to_schema(src_df, schema, country_val, survey_val, quarter_val, source_types)
   aligned_df <- result$aligned_df
   extra_cols <- result$extra_cols
 
@@ -188,3 +199,10 @@ message(sprintf(">> Update metadata: %.1f sec", difftime(Sys.time(), t_step, uni
 t_step <- Sys.time()
 validate_metadata_sync(METADATA_TABLE, change_keys, HARMONIZED_ALL, HARMONIZED_OFFICIAL, sc)
 message(sprintf(">> Validate metadata sync: %.1f sec", difftime(Sys.time(), t_step, units = "secs")))
+
+issues <- bind_rows(kept_all$issues, kept_ouo$issues, bind_rows(cast_issues))
+message(sprintf(
+  "CAST-LOG summary: %d survey(s), %d distinct column(s), %.0f affected rows summed across columns",
+  nrow(distinct(issues, countrycode, year, survname, quarter)),
+  n_distinct(issues$column_name), sum(issues$n_affected)
+))
