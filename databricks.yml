@@ -11,7 +11,7 @@ resources:
       email_notifications:
         on_failure:
           - mgronert@worldbankgroup.org
-          - mvisintini@worldbankgroup.org
+          - mvisintini@worldbank.org
       max_concurrent_runs: 1
       performance_target: PERFORMANCE_OPTIMIZED
       trigger:
