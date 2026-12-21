@@ -560,8 +560,9 @@ guard_schema_changes <- function(kept, changed) {
   }))
   if (length(affected)) {
     stop(
-      "Non-NULL values remain in columns changing type. Run tools/set_stacked_version_to_null ",
-      "to re-stack these surveys from source (countrycode, year, survname, quarter):\n",
+      "Non-NULL values remain in columns changing type. Re-stack these surveys from source ",
+      "(tools/set_stacked_version_to_null, or rebuild with ",
+      "tools/rebuild_harmonized) (countrycode, year, survname, quarter):\n",
       paste(affected, collapse = "\n"), call. = FALSE
     )
   }

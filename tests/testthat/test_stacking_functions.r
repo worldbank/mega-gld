@@ -614,7 +614,7 @@ test_that("migration guard reports only populated changed columns on retained su
     educat_isced = c(NA_real_, 1), industrycat_isic_year = c(100L, NA_integer_), hhid = "001"
   )
   kept <- keep_existing_records(existing, existing[2, ], names(existing))
-  err <- expect_error(guard_schema_changes(kept, changed$column_name), "set_stacked_version_to_null")
+  err <- expect_error(guard_schema_changes(kept, changed$column_name), "Re-stack these surveys")
   expect_match(conditionMessage(err), "industrycat_isic_year: (AAA, 2020, LFS, NA)", fixed = TRUE)
   expect_false(grepl("educat_isced|BBB|hhid", conditionMessage(err)))
   kept$industrycat_isic_year <- NA_integer_
@@ -631,7 +631,7 @@ test_that("schema change guard examines only retained rows before normalizing th
   ))
   schema <- get_gld_schema()[c("countrycode", "year", "survname", "quarter", "industrycat_isic_year", "hhid")]
   expect_error(remove_records_to_update(src, filter(src, countrycode == "BBB"), schema),
-               "set_stacked_version_to_null[[:print:][:space:]]*industrycat_isic_year: .AAA, 2020, LFS, NA")
+               "Re-stack these surveys[[:print:][:space:]]*industrycat_isic_year: .AAA, 2020, LFS, NA")
   kept <- remove_records_to_update(src, filter(src, countrycode == "AAA"), schema)
   expect_equal(spark_column_types(kept)[["industrycat_isic_year"]], "StringType")
   out <- collect(kept)
