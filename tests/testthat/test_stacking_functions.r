@@ -651,7 +651,7 @@ test_that("audit totals and append-only logs distinguish invalid values from war
 })
 
 test_that("version resets preview safely, clone before updating and reject a failed verification", {
-  rlang::local_bindings(TARGET_SCHEMA = "test_schema", METADATA_TABLE = "test_schema.meta",
+  rlang::local_bindings(CSC_SCHEMA = "test_schema", METADATA_TABLE = "test_schema.meta",
                         .env = environment(reset_stacked_versions))
   rows <- data.frame(filename = "abc", classification = "Official Use",
                      stacked_all_table_version = 3L, stacked_ouo_table_version = 2L)

@@ -105,15 +105,8 @@ message(sprintf(">> Anti-join cleanup: %.1f sec", difftime(Sys.time(), t_step, u
 
 # Validate records were removed correctly
 t_step <- Sys.time()
-update_list <- build_update_list(change_keys)
-create_cast_log(sc)
-kept_all <- check_retained_conversions(sc, harmonized_all, change_keys, schema, HARMONIZED_ALL, job_run_id)
-kept_ouo <- NULL
-if (any(vapply(update_list, function(item) isTRUE(item$classification == OFFICIAL_CLASS), logical(1)))) {
-  kept_ouo <- check_retained_conversions(sc, harmonized_ouo, change_keys, schema, HARMONIZED_OFFICIAL, job_run_id)
-}
-validate_record_removal(harmonized_all, harmonized_all_cleaned, change_keys, "HARMONIZED_ALL", kept_all$n_rows)
-validate_record_removal(harmonized_ouo, harmonized_ouo_cleaned, change_keys, "HARMONIZED_OFFICIAL", kept_ouo$n_rows)
+validate_record_removal(harmonized_all, harmonized_all_cleaned, change_keys, "HARMONIZED_ALL")
+validate_record_removal(harmonized_ouo, harmonized_ouo_cleaned, change_keys, "HARMONIZED_OFFICIAL")
 message("✓ Verified no overlapping records remain in cleaned data")
 message(sprintf(">> Validate record removal: %.1f sec", difftime(Sys.time(), t_step, units = "secs")))
 
@@ -121,6 +114,9 @@ message(sprintf(">> Validate record removal: %.1f sec", difftime(Sys.time(), t_s
 
 # Process tables that need updating
 t_step <- Sys.time()
+update_list <- build_update_list(change_keys)
+create_cast_log(sc)
+
 all_dfs <- list()
 ouo_dfs <- list()
 cast_issues <- vector("list", length(update_list))
@@ -200,7 +196,7 @@ t_step <- Sys.time()
 validate_metadata_sync(METADATA_TABLE, change_keys, HARMONIZED_ALL, HARMONIZED_OFFICIAL, sc)
 message(sprintf(">> Validate metadata sync: %.1f sec", difftime(Sys.time(), t_step, units = "secs")))
 
-issues <- bind_rows(kept_all$issues, kept_ouo$issues, bind_rows(cast_issues))
+issues <- bind_rows(cast_issues)
 message(sprintf(
   "CAST-LOG summary: %d survey(s), %d distinct column(s), %.0f affected rows summed across columns",
   nrow(distinct(issues, countrycode, year, survname, quarter)),

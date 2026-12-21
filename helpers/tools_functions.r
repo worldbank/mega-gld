@@ -23,7 +23,7 @@ if (!exists("check_conversions")) source("helpers/stacking_functions.r")
 #' @param sc Spark connection.
 #' @return Fully qualified name of the backup table.
 backup_metadata_table <- function(sc) {
-  backup <- paste0(TARGET_SCHEMA, "._ingestion_metadata_bkp_", format(Sys.time(), "%Y%m%d_%H%M%S"))
+  backup <- paste0(CSC_SCHEMA, "._ingestion_metadata_bkp_", format(Sys.time(), "%Y%m%d_%H%M%S"))
   DBI::dbExecute(sc, paste("CREATE TABLE", backup, "DEEP CLONE", METADATA_TABLE))
   rows <- DBI::dbGetQuery(sc, paste("SELECT COUNT(*) AS n FROM", backup))
   message("Metadata backup: ", backup, " (", rows$n, " rows)")
@@ -71,7 +71,7 @@ metadata_selection <- function(sc, ids) {
 #' @return Matching metadata rows, without reading unrelated survey tables.
 select_by_columns <- function(sc, columns) {
   rows <- metadata_selection(sc)
-  parts <- strsplit(TARGET_SCHEMA, ".", fixed = TRUE)[[1]]
+  parts <- strsplit(CSC_SCHEMA, ".", fixed = TRUE)[[1]]
   candidates <- DBI::dbGetQuery(sc, sprintf(
     paste("SELECT table_name, column_name FROM %s.information_schema.columns",
           "WHERE table_schema = %s AND lower(column_name) IN (%s)"),
@@ -80,7 +80,7 @@ select_by_columns <- function(sc, columns) {
   by_table <- split(candidates$column_name, tolower(candidates$table_name))
   tables <- intersect(tolower(rows$table_name), names(by_table))
   populated <- Filter(function(table_name) {
-    src <- tbl(sc, paste0(TARGET_SCHEMA, ".", table_name))
+    src <- tbl(sc, paste0(CSC_SCHEMA, ".", table_name))
     types <- spark_column_types(src)
     predicates <- vapply(by_table[[table_name]], function(column) {
       ref <- paste0("`", gsub("`", "``", column, fixed = TRUE), "`")
@@ -174,11 +174,37 @@ schema_type_audit <- function(sc) {
   print(differences, n = Inf, width = Inf)
   detail <- bind_rows(lapply(seq_len(nrow(rows)), function(i) {
     message(sprintf("Auditing %d/%d: %s", i, nrow(rows), rows$table_name[i]))
-    src <- tbl(sc, paste0(TARGET_SCHEMA, ".", rows$table_name[i]))
+    src <- tbl(sc, paste0(CSC_SCHEMA, ".", rows$table_name[i]))
     check_conversions(src, schema) %>%
       mutate(filename = rows$filename[i], table_name = rows$table_name[i], .before = 1)
   }))
   summary <- summarize_type_audit(detail)
   detail$example_values <- vapply(detail$example_values, paste, character(1), collapse = "; ")
   list(summary = summary, detail = detail, differences = differences)
+}
+
+
+#' Check retained values before rewriting, including infinities in old DOUBLE
+#' columns. Use the same grouped scan for the post-anti-join row count.
+check_retained_conversions <- function(sc, original, change_keys, schema, table_name, job_run_id) {
+  kept <- keep_existing_records(original, change_keys, names(schema))
+  checks <- conversion_counts(
+    group_by(kept, countrycode, year, survname, quarter), schema, spark_column_types(kept)
+  )
+  counts <- checks$counts
+  affected <- rep(FALSE, nrow(counts))
+  for (column in names(checks$issues)) {
+    affected <- affected | counts[[paste0("affected_", column)]] > 0
+  }
+  issues <- lapply(which(affected), function(i) {
+    key <- counts[i, ]
+    item <- list(table_name = table_name, country = key$countrycode, year = key$year,
+                 survname = key$survname, quarter = key$quarter)
+    conditions <- vapply(c("countrycode", "year", "survname", "quarter"), function(column) {
+      sprintf("`%s` <=> %s", column, spark_string_sql(key[[column]]))
+    }, character(1))
+    survey <- kept %>% filter(!!sql(paste(conditions, collapse = " AND ")))
+    log_conversion_issues(sc, item, conversion_detail(survey, checks, i), job_run_id)
+  })
+  list(n_rows = sum(as.numeric(counts$n_rows)), issues = bind_rows(issues))
 }

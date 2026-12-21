@@ -396,32 +396,6 @@ log_conversion_issues <- function(sc, item, detail, job_run_id = NA_character_) 
 }
 
 
-#' Check retained values before rewriting, including infinities in old DOUBLE
-#' columns. Use the same grouped scan for the post-anti-join row count.
-check_retained_conversions <- function(sc, original, change_keys, schema, table_name, job_run_id) {
-  kept <- keep_existing_records(original, change_keys, names(schema))
-  checks <- conversion_counts(
-    group_by(kept, countrycode, year, survname, quarter), schema, spark_column_types(kept)
-  )
-  counts <- checks$counts
-  affected <- rep(FALSE, nrow(counts))
-  for (column in names(checks$issues)) {
-    affected <- affected | counts[[paste0("affected_", column)]] > 0
-  }
-  issues <- lapply(which(affected), function(i) {
-    key <- counts[i, ]
-    item <- list(table_name = table_name, country = key$countrycode, year = key$year,
-                 survname = key$survname, quarter = key$quarter)
-    conditions <- vapply(c("countrycode", "year", "survname", "quarter"), function(column) {
-      sprintf("`%s` <=> %s", column, spark_string_sql(key[[column]]))
-    }, character(1))
-    survey <- kept %>% filter(!!sql(paste(conditions, collapse = " AND ")))
-    log_conversion_issues(sc, item, conversion_detail(survey, checks, i), job_run_id)
-  })
-  list(n_rows = sum(as.numeric(counts$n_rows)), issues = bind_rows(issues))
-}
-
-
 #' Update metadata with new stacked versions
 #'
 #' @param metadata_df Original metadata DataFrame
@@ -606,13 +580,11 @@ remove_records_to_update <- function(harmonized_df, change_keys_df, schema) {
 #' @param cleaned_df DataFrame after anti-join
 #' @param change_keys_df DataFrame with keys to remove
 #' @param table_name Name of table for logging
-#' @param cleaned_count Row count from the retained conversion scan, if available.
 #' @return Number of records removed
-validate_record_removal <- function(original_df, cleaned_df, change_keys_df, table_name = "table",
-                                    cleaned_count = NULL) {
+validate_record_removal <- function(original_df, cleaned_df, change_keys_df, table_name = "table") {
   # Count records before and after
   original_count <- original_df %>% count() %>% collect() %>% pull(n)
-  if (is.null(cleaned_count)) cleaned_count <- cleaned_df %>% count() %>% collect() %>% pull(n)
+  cleaned_count <- cleaned_df %>% count() %>% collect() %>% pull(n)
   removed_count <- original_count - cleaned_count
   
   message(sprintf("✓ Removed %d record(s) from %s", removed_count, table_name))
