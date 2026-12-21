@@ -404,6 +404,26 @@ test_that("align_dataframe_to_schema adds countrycode, survname, and quarter", {
   expect_equal(aligned_df$quarter[1], "Q1")
 })
 
+test_that("align_dataframe_to_schema takes year from metadata, not the source", {
+  skip_if(!exists("sc"), "Spark connection (sc) required")
+  schema <- get_gld_schema()
+
+  test_df <- copy_to(sc, data.frame(
+    year = c(2023L, 2024L, NA_integer_), hhid = "001", pid = c("1", "2", "3"),
+    stringsAsFactors = FALSE
+  ), overwrite = TRUE)
+
+  aligned <- align_dataframe_to_schema(test_df, schema, "TST", "LFS", "NA",
+                                       year_val = 2023L)$aligned_df %>% collect()
+  expect_equal(aligned$year, rep(2023L, 3))
+
+  kept <- align_dataframe_to_schema(test_df, schema, NULL, NULL, NULL)$aligned_df %>% collect()
+  expect_equal(sort(kept$year, na.last = TRUE), c(2023L, 2024L, NA_integer_))
+
+  expect_error(align_dataframe_to_schema(test_df, schema, "TST", "LFS", "NA", year_val = NA),
+               "single year")
+})
+
 test_that("align_dataframe_to_schema fills missing columns with NULL", {
   skip_if(!exists("sc"), "Spark connection (sc) required")
   schema <- get_gld_schema()

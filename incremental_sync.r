@@ -139,7 +139,8 @@ for (i in seq_along(update_list)) {
   source_types <- spark_column_types(src_df)
   detail <- check_conversions(src_df, schema, source_types)
   cast_issues[[i]] <- log_conversion_issues(sc, item, detail, job_run_id)
-  result <- align_dataframe_to_schema(src_df, schema, country_val, survey_val, quarter_val, source_types)
+  result <- align_dataframe_to_schema(src_df, schema, country_val, survey_val, quarter_val, source_types,
+                                      year_val = year_val)
   aligned_df <- result$aligned_df
   extra_cols <- result$extra_cols
 

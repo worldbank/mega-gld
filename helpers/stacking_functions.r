@@ -245,15 +245,24 @@ invalid_condition_sql <- function(col_name, source_type, target_type) {
 #' @param survey_val Survey name value to add
 #' @param quarter_val Quarter or literal "NA" for annual surveys.
 #' @param source_types Named Spark types shared with the pre-cast check.
+#' @param year_val Survey year from metadata. When given, it replaces the
+#'   source year so every row is filed under its metadata key (source files can
+#'   carry other or missing years, e.g. UGA 2023 UNHS).
 #' @return Aligned DataFrame and ignored extra column names.
 align_dataframe_to_schema <- function(src_df, schema, country_val, survey_val, quarter_val,
-                                      source_types = spark_column_types(src_df)) {
+                                      source_types = spark_column_types(src_df),
+                                      year_val = NULL) {
+  if (!is.null(year_val) && (length(year_val) != 1 || is.na(suppressWarnings(as.integer(year_val))))) {
+    stop("year_val must be a single year, got: ", paste(year_val, collapse = ", "), call. = FALSE)
+  }
   targets <- stacking_targets(schema, names(source_types))
   literals <- list(countrycode = country_val, survname = survey_val, quarter = quarter_val)
   mutate_exprs <- list()
   for (col_name in names(targets)) {
     literal <- literals[[col_name]]
-    mutate_exprs[[col_name]] <- if (!is.null(literal)) {
+    mutate_exprs[[col_name]] <- if (col_name == "year" && !is.null(year_val)) {
+      sql(sprintf("CAST(%d AS INT)", as.integer(year_val)))
+    } else if (!is.null(literal)) {
       sql(sprintf("CAST(%s AS STRING)", spark_string_sql(literal)))
     } else {
       sql(conversion_sql(col_name, source_types[col_name], targets[[col_name]]))
