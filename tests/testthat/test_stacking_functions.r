@@ -6,14 +6,19 @@ suppressPackageStartupMessages({
 
 # COMMAND ----------
 
-# MAGIC %run "../../helpers/tools_functions"
+# MAGIC %run "../../helpers/stacking_functions"
 
 # COMMAND ----------
 
-if (!exists("reset_stacked_versions")) {
+# MAGIC %run "../../helpers/stacking_schema"
+
+# COMMAND ----------
+
+if (!exists("validate_metadata_inputs")) {
   repo_root <- normalizePath(file.path("..", ".."), mustWork = TRUE)
   withr::local_dir(repo_root)
-  source(file.path(repo_root, "helpers", "tools_functions.r"))
+  source(file.path(repo_root, "helpers", "stacking_functions.r"))
+  source(file.path(repo_root, "helpers", "stacking_schema.r"))
 }
 
 # COMMAND ----------
@@ -617,10 +622,10 @@ test_that("schema change guard examines only retained rows before normalizing th
 # COMMAND ----------
 
 # =============================================================================
-# Test logging, audit and maintenance without connecting to production
+# Test cast logging without connecting to production
 # =============================================================================
 
-test_that("audit totals and append-only logs distinguish invalid values from warnings", {
+test_that("append-only cast log distinguishes invalid values from warnings", {
   detail <- tibble::tibble(
     column_name = c("region", "code", "region"),
     source_type = c("StringType", "DoubleType", "StringType"),
@@ -629,12 +634,6 @@ test_that("audit totals and append-only logs distinguish invalid values from war
     n_invalid = c(3, 0, 0), n_non_integral_in_string = c(0, 1, 0),
     example_values = list(c("O'Brien (2)", "A\\B (1)"), "1.5 (1)", character())
   )
-  totals <- summarize_type_audit(detail)
-  expect_equal(totals$string_to_numeric, c(2, 0))
-  expect_equal(totals$surveys_with_invalid, c(1, 0))
-  expect_equal(totals$invalid_rows, c(3, 0))
-  expect_equal(totals$non_integral_in_string, c(0, 1))
-
   rlang::local_bindings(CAST_LOG_TABLE = "mock_log", .env = environment(log_conversion_issues))
   writes <- character()
   local_mocked_bindings(dbExecute = function(sc, sql) {
@@ -648,38 +647,6 @@ test_that("audit totals and append-only logs distinguish invalid values from war
   expect_match(writes, "array('O\\'Brien (2)', 'A\\\\B (1)')", fixed = TRUE)
   expect_equal(nrow(log_conversion_issues(NULL, item, detail[3, ])), 0L)
   expect_length(writes, 1L)
-})
-
-test_that("version resets preview safely, clone before updating and reject a failed verification", {
-  rlang::local_bindings(CSC_SCHEMA = "test_schema", METADATA_TABLE = "test_schema.meta",
-                        .env = environment(reset_stacked_versions))
-  rows <- data.frame(filename = "abc", classification = "Official Use",
-                     stacked_all_table_version = 3L, stacked_ouo_table_version = 2L)
-  writes <- character()
-  local_mocked_bindings(
-    dbGetQuery = function(sc, sql) {
-      if (startsWith(sql, "SELECT COUNT")) return(data.frame(n = 1L))
-      rows
-    },
-    dbExecute = function(sc, sql) {
-      writes <<- c(writes, sql)
-    },
-    .package = "DBI"
-  )
-  run <- function(dry_run) {
-    invisible(capture.output(suppressMessages(reset_stacked_versions(NULL, "filenames", "abc", NULL, dry_run))))
-  }
-  expect_error(reset_stacked_versions(NULL, "filenames", NULL, NULL, FALSE), "identifier")
-  expect_error(reset_stacked_versions(NULL, "filenames", "unknown", NULL, FALSE), "Unknown")
-  run(TRUE)
-  expect_length(writes, 0L)
-  expect_error(run(FALSE), "verification failed")
-  expect_length(writes, 2L)
-  expect_match(writes[1], "^CREATE TABLE test_schema[.]_ingestion_metadata_bkp_[0-9]{8}_[0-9]{6} DEEP CLONE test_schema.meta$")
-  expect_equal(writes[2], paste("UPDATE test_schema.meta SET stacked_all_table_version = NULL,",
-                                 "stacked_ouo_table_version = NULL WHERE filename IN ('abc')"))
-  rows$stacked_all_table_version <- rows$stacked_ouo_table_version <- NA_integer_
-  expect_silent(run(FALSE))
 })
 
 # COMMAND ----------

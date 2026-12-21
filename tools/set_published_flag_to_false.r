@@ -17,26 +17,24 @@ library(DBI)
 
 # COMMAND ----------
 
-# MAGIC %run "../helpers/tools_functions"
-
-# COMMAND ----------
-
-if (!exists("is_databricks")) source("helpers/config.r")
-if (!is_databricks()) source("helpers/tools_functions.r")
-
-# COMMAND ----------
-
 # Please enter the ids of the files you wish to republish, as
 # ids <- c("id_1", "id_2")
 
 # If you need to republish multiple tables, you may query the _ingestion_metadata table and assign the filename column to ids
 
 ids <- character(0)
-DRY_RUN <- TRUE
 
 # COMMAND ----------
 
-if (is_databricks()) {
-  sc <- spark_connect(method = "databricks")
-  update_selected_metadata(sc, metadata_selection(sc, ids), "published = FALSE", DRY_RUN)
-}
+sc <- spark_connect(method = "databricks")
+
+# COMMAND ----------
+
+if (length(ids) == 0) stop("No ids provided")
+DBI::dbExecute(sc, paste0("
+  UPDATE ", METADATA_TABLE, "
+  SET published = FALSE
+  WHERE filename IN (",
+  paste(paste0("'", ids, "'"), collapse = ", "),
+  ")"
+))

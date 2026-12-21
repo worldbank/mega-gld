@@ -60,9 +60,9 @@ Changing these destinations does not migrate an existing table. Before running a
 
 #### Updating the stacking schema when the data dictionary changes
 
-Before changing a column type, pause the job and run [backup_metadata](tools/backup_metadata.r) with `DRY_RUN <- FALSE`. Run [schema_type_audit](tools/schema_type_audit.r) to compare source and harmonized types and review conversion issues. The audit is read-only unless `WRITE_RESULT <- TRUE`, which overwrites `_schema_type_audit`.
+Before changing a column type, pause the job. Run [schema_type_audit](tools/schema_type_audit.r) to compare source and harmonized types and review conversion issues. The audit is read-only unless `WRITE_RESULT <- TRUE`, which overwrites `_schema_type_audit`.
 
-Use [set_stacked_version_to_null](tools/set_stacked_version_to_null.r) in `columns` mode to select stacking surveys with non-missing source values, or `filenames` mode for specific metadata filenames. Review the dry run, including the Official Use count, before setting `DRY_RUN <- FALSE`. Manual metadata updates first deep-clone `_ingestion_metadata`. Resetting versions does not change ingestion or publication flags. Sync stops if a retained survey still has non-NULL data in a column changing type: re-stack the listed surveys from source rather than converting potentially lossy codes.
+Use [set_stacked_version_to_null](tools/set_stacked_version_to_null.r) in `columns` mode to select stacking surveys with non-missing source values, or `filenames` mode for specific metadata filenames. Review the dry run, including the Official Use count, before setting `DRY_RUN <- FALSE`. Before updating, it deep-clones `_ingestion_metadata`. Resetting versions does not change ingestion or publication flags. Sync stops if a retained survey still has non-NULL data in a column changing type: re-stack the listed surveys from source rather than converting potentially lossy codes.
 
 Numeric conversions accept only finite values and require whole, in-range values for integers. Before the harmonized writes, `_stacking_cast_log` records counts and up to 20 examples per survey and column for invalid values converted to NULL and non-integral numeric codes preserved as strings. Missing tokens are not errors. Counts are per column, so one record can contribute to several issues. Check the job run ID when comparing retries.
 
