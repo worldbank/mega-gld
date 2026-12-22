@@ -665,6 +665,25 @@ test_that("conversion check ignores source values of keys supplied by metadata",
 # Test cast logging without connecting to production
 # =============================================================================
 
+test_that("quoted literals with apostrophes pass the DBI parser", {
+  # sparklyr runs every statement through DBI::sqlInterpolate(), which does not
+  # recognize \' as an escape and fails with "Unterminated literal".
+  for (value in c("21 - Murang'a", "a'b'c", "A\\B's", "why?name")) {
+    statement <- paste("SELECT", spark_string_sql(value))
+    expect_equal(as.character(DBI::sqlInterpolate(DBI::ANSI(), statement)), statement)
+  }
+  expect_equal(spark_string_sql("21 - Murang'a"), "'21 - Murang\\u0027a'")
+  expect_equal(spark_string_sql(NA), "NULL")
+})
+
+test_that("columns holding text or decimals are not typed as integer", {
+  schema <- get_gld_schema()
+  expect_equal(schema$migrated_from_code, "string")
+  expect_equal(schema$migrated_years, "double")
+  expect_equal(schema$vocational_length_l, "double")
+  expect_equal(schema$vocational_length_u, "double")
+})
+
 test_that("append-only cast log distinguishes invalid values from warnings", {
   detail <- tibble::tibble(
     column_name = c("region", "code", "region"),
@@ -684,7 +703,7 @@ test_that("append-only cast log distinguishes invalid values from warnings", {
   expect_equal(logged$n_affected, c(3, 1))
   expect_equal(logged$issue, c("invalid_to_null", "non_integral_in_string"))
   expect_match(writes, "INSERT INTO mock_log SELECT current_timestamp(), NULL, 'test'", fixed = TRUE)
-  expect_match(writes, "array('O\\'Brien (2)', 'A\\\\B (1)')", fixed = TRUE)
+  expect_match(writes, "array('O\\u0027Brien (2)', 'A\\\\B (1)')", fixed = TRUE)
   expect_equal(nrow(log_conversion_issues(NULL, item, detail[3, ])), 0L)
   expect_length(writes, 1L)
 

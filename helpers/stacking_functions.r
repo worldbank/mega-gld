@@ -122,7 +122,8 @@ build_update_list <- function(change_keys_df) {
 spark_string_sql <- function(x) {
   if (is.na(x)) return("NULL")
   x <- gsub("\\", "\\\\", as.character(x), fixed = TRUE)
-  paste0("'", gsub("'", "\\'", x, fixed = TRUE), "'")
+  # Not \' (DBI rejects it as unterminated) or '' (Spark can drop the apostrophe).
+  paste0("'", gsub("'", "\\u0027", x, fixed = TRUE), "'")
 }
 
 
