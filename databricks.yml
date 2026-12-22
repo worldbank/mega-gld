@@ -10,8 +10,8 @@ resources:
       name: GLD_pipeline
       email_notifications:
         on_failure:
+          - mgronert@worldbankgroup.org
           - mvisintini@worldbank.org
-          - mgronert@worldbank.org
       max_concurrent_runs: 1
       performance_target: PERFORMANCE_OPTIMIZED
       trigger:
@@ -56,6 +56,8 @@ resources:
           notebook_task:
             notebook_path: incremental_sync
             source: GIT
+            base_parameters:
+              job_run_id: "{{job.run_id}}"
           existing_cluster_id: 0325-175804-46t5j6kj
 
         - task_key: json_creation

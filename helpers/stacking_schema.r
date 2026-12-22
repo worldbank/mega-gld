@@ -3,6 +3,11 @@
 
 #' Get the standard GLD harmonized schema
 #'
+#' ISIC, ISCO and ISCED classification codes are strings: letters and leading
+#' zeros carry meaning. Stata uses empty strings and numeric . or .a through
+#' .z for missing values. Stacking also recognizes their text representations
+#' and applies missing-aware, range-checked conversions to numeric targets.
+#'
 #' @return A named list where names are column names and values are data types
 get_gld_schema <- function() {
   list(
@@ -62,7 +67,7 @@ get_gld_schema <- function() {
     educat5 = "integer",
     educat4 = "integer",
     educat_orig = "string",
-    educat_isced = "double",
+    educat_isced = "string",
     vocational = "integer",
     vocational_type = "integer",
     vocational_length_l = "integer",
@@ -100,7 +105,7 @@ get_gld_schema <- function() {
     empstat_2 = "integer",
     ocusec_2 = "integer",
     industry_orig_2 = "string",
-    industrycat_isic_2 = "integer",
+    industrycat_isic_2 = "string",
     industrycat10_2 = "integer",
     industrycat4_2 = "integer",
     occup_orig_2 = "string",
@@ -129,7 +134,7 @@ get_gld_schema <- function() {
     empstat_year = "integer",
     ocusec_year = "integer",
     industry_orig_year = "string",
-    industrycat_isic_year = "integer",
+    industrycat_isic_year = "string",
     industrycat10_year = "integer",
     industrycat4_year = "integer",
     occup_orig_year = "string",
@@ -150,7 +155,7 @@ get_gld_schema <- function() {
     empstat_2_year = "integer",
     ocusec_2_year = "integer",
     industry_orig_2_year = "string",
-    industrycat_isic_2_year = "integer",
+    industrycat_isic_2_year = "string",
     industrycat10_2_year = "integer",
     industrycat4_2_year = "integer",
     occup_orig_2_year = "string",

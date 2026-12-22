@@ -117,66 +117,294 @@ build_update_list <- function(change_keys_df) {
 }
 
 
+#' Quote a Spark SQL string literal, including untrusted text in log examples.
+spark_string_sql <- function(x) {
+  if (is.na(x)) return("NULL")
+  x <- gsub("\\", "\\\\", as.character(x), fixed = TRUE)
+  paste0("'", gsub("'", "\\'", x, fixed = TRUE), "'")
+}
+
+
+#' Get a named vector of Spark types without collecting any data.
+spark_column_types <- function(df) {
+  vapply(sparklyr::sdf_schema(df), `[[`, character(1), "type")
+}
+
+
+#' Include dynamic string columns in the standard schema.
+stacking_targets <- function(schema, columns) {
+  dynamic <- setdiff(Filter(is_dynamic_column, columns), names(schema))
+  c(schema, setNames(as.list(rep("string", length(dynamic))), dynamic))
+}
+
+
+#' Recognize Stata missing tokens without changing surrounding whitespace on data.
+#'
+#' @param col_sql Quoted column reference.
+missing_token_sql <- function(col_sql) {
+  sprintf("(%s IS NULL OR trim(%s) RLIKE r'^\\s*([.][a-z]?)?\\s*$')", col_sql, col_sql)
+}
+
+
+#' Test a source value for missingness before conversion or re-stack selection.
+missing_value_sql <- function(col_sql, source_type) {
+  if (source_type == "StringType") return(missing_token_sql(col_sql))
+  if (source_type %in% c("DoubleType", "FloatType")) {
+    return(sprintf("(%s IS NULL OR isnan(%s))", col_sql, col_sql))
+  }
+  sprintf("(%s IS NULL)", col_sql)
+}
+
+
+#' Build the value and diagnostic predicates together so audit and write agree.
+#'
+#' @param col_name Source column name.
+#' @param source_type Spark type name, or NA for an absent column.
+#' @param target_type GLD schema type.
+#' @return SQL expressions for the value and any applicable issue predicates.
+conversion_rule <- function(col_name, source_type, target_type) {
+  x <- paste0("`", gsub("`", "``", col_name, fixed = TRUE), "`")
+  target <- toupper(target_type)
+  if (!target %in% c("STRING", "INTEGER", "DOUBLE")) {
+    stop("Unsupported GLD target type for ", col_name, ": ", target_type)
+  }
+  if (is.na(source_type) || source_type == "NullType") {
+    return(list(value = sprintf("CAST(NULL AS %s)", target)))
+  }
+
+  text <- source_type == "StringType"
+  floating <- source_type %in% c("DoubleType", "FloatType")
+  integral <- source_type %in% c("ByteType", "ShortType", "IntegerType", "LongType")
+  if (!text && !floating && !integral && source_type != "BooleanType") {
+    stop("Unsupported Spark source type for ", col_name, ": ", source_type)
+  }
+  cast <- sprintf("CAST(%s AS %s)", x, target)
+  if (source_type == "BooleanType") return(list(value = cast))
+
+  missing <- missing_value_sql(x, source_type)
+  if (target == "STRING" && !floating) {
+    if (integral) return(list(value = cast))
+    if (col_name %in% c("countrycode", "survname", "quarter", "year")) {
+      return(list(value = x))
+    }
+    return(list(value = sprintf("CASE WHEN %s THEN NULL ELSE %s END", missing, x)))
+  }
+
+  if (integral) {
+    if (target == "DOUBLE" || source_type != "LongType") return(list(value = cast))
+    valid <- sprintf("%s BETWEEN -2147483648 AND 2147483647", x)
+  } else {
+    # Promote floats before comparing to INT_MAX, which rounds up in FLOAT.
+    d <- if (text) sprintf("try_cast(trim(%s) AS DOUBLE)", x) else sprintf("CAST(%s AS DOUBLE)", x)
+    finite <- sprintf("(%s IS NOT NULL AND NOT isnan(%s) AND abs(%s) < CAST('Infinity' AS DOUBLE))", d, d, d)
+    if (target == "STRING") {
+      # Doubles outside BIGINT range have no fractional bits, but must not overflow.
+      outside <- sprintf("(%s < -9223372036854775808D OR %s >= 9223372036854775808D)", d, d)
+      whole <- sprintf("%s = floor(%s)", d, d)
+      value <- sprintf(paste(
+        "CASE WHEN %s THEN NULL WHEN NOT %s THEN %s",
+        "WHEN %s THEN format_string('%%.0f', %s)",
+        "WHEN %s THEN CAST(CAST(%s AS BIGINT) AS STRING) ELSE %s END"
+      ), missing, finite, cast, outside, d, whole, d, cast)
+      warning <- sprintf("NOT %s AND NOT (%s AND (%s OR %s))", missing, finite, outside, whole)
+      return(list(value = value, missing = missing, non_integral = warning))
+    }
+    valid <- finite
+    cast <- d
+    if (target == "INTEGER") {
+      valid <- sprintf("%s AND %s BETWEEN -2147483648 AND 2147483647 AND %s = floor(%s)", finite, d, d, d)
+      cast <- sprintf("CAST(%s AS INT)", d)
+    }
+  }
+
+  list(
+    value = sprintf("CASE WHEN %s THEN NULL WHEN %s THEN %s ELSE NULL END", missing, valid, cast),
+    missing = missing,
+    invalid = sprintf("NOT %s AND NOT (%s)", missing, valid)
+  )
+}
+
+
+#' Return the ANSI-safe SQL expression for one GLD column.
+conversion_sql <- function(col_name, source_type, target_type) {
+  conversion_rule(col_name, source_type, target_type)$value
+}
+
+
+#' Return the predicate for non-missing values lost on conversion, or NULL.
+invalid_condition_sql <- function(col_name, source_type, target_type) {
+  conversion_rule(col_name, source_type, target_type)$invalid
+}
+
+
 #' Align a source DataFrame to the standard schema
 #'
 #' @param src_df Source DataFrame to align
 #' @param schema Target schema (named list with column names and types)
 #' @param country_val Country code value to add
 #' @param survey_val Survey name value to add
-#' @return List with two elements: aligned_df (DataFrame) and extra_cols (character vector)
-align_dataframe_to_schema <- function(src_df, schema, country_val, survey_val, quarter_val) {
-  
-  # Extract expected columns from schema
-  expected_cols <- names(schema)
-  
-  # Get source columns
-  src_cols <- colnames(src_df)
-  
-  # Build mutate expressions for expected columns
+#' @param quarter_val Quarter or literal "NA" for annual surveys.
+#' @param source_types Named Spark types shared with the pre-cast check.
+#' @param year_val Survey year from metadata. When given, it replaces the
+#'   source year so every row is filed under its metadata key (source files can
+#'   carry other or missing years, e.g. UGA 2023 UNHS).
+#' @return Aligned DataFrame and ignored extra column names.
+align_dataframe_to_schema <- function(src_df, schema, country_val, survey_val, quarter_val,
+                                      source_types = spark_column_types(src_df),
+                                      year_val = NULL) {
+  if (!is.null(year_val) && (length(year_val) != 1 || is.na(suppressWarnings(as.integer(year_val))))) {
+    stop("year_val must be a single year, got: ", paste(year_val, collapse = ", "), call. = FALSE)
+  }
+  targets <- stacking_targets(schema, names(source_types))
+  literals <- list(countrycode = country_val, survname = survey_val, quarter = quarter_val)
   mutate_exprs <- list()
-  
-  for (col_name in expected_cols) {
-    target_type <- schema[[col_name]]
-    
-    if (col_name == "countrycode" && !is.null(country_val)) {
-      mutate_exprs[[col_name]] <- sql(paste0("CAST('", country_val, "' AS ", target_type, ")"))
-    } else if (col_name == "survname" && !is.null(survey_val)) {
-      mutate_exprs[[col_name]] <- sql(paste0("CAST('", survey_val, "' AS ", target_type, ")"))
-    } else if (col_name == "quarter" && !is.null(quarter_val)) {
-      mutate_exprs[[col_name]] <- sql(paste0("CAST('", quarter_val, "' AS ", target_type, ")"))
-    }  else if (col_name %in% src_cols) {
-      # Column exists in source, cast it to schema type
-      mutate_exprs[[col_name]] <- sql(paste0("CAST(", col_name, " AS ", target_type, ")"))
+  for (col_name in names(targets)) {
+    literal <- literals[[col_name]]
+    mutate_exprs[[col_name]] <- if (col_name == "year" && !is.null(year_val)) {
+      sql(sprintf("CAST(%d AS INT)", as.integer(year_val)))
+    } else if (!is.null(literal)) {
+      sql(sprintf("CAST(%s AS STRING)", spark_string_sql(literal)))
     } else {
-      # Column is missing in source, fill with NULL
-      mutate_exprs[[col_name]] <- sql(paste0("CAST(NULL AS ", target_type, ")"))
+      sql(conversion_sql(col_name, source_types[col_name], targets[[col_name]]))
     }
   }
-  
-  # Identify dynamic columns (subnational and GAUL)
-  dynamic_cols <- src_cols[sapply(src_cols, is_dynamic_column)]
-  dynamic_cols <- setdiff(dynamic_cols, expected_cols)
-  
-  # Add dynamic columns to mutate expressions
-  for (dc in dynamic_cols) {
-    mutate_exprs[[dc]] <- expr(as.character(!!sym(dc)))
+  list(
+    aligned_df = src_df %>% mutate(!!!mutate_exprs) %>% select(all_of(names(targets))),
+    extra_cols = setdiff(names(source_types), names(targets))
+  )
+}
+
+
+#' Retrieve only the most frequent offending values, with deterministic ties.
+conversion_examples <- function(src_df, column, condition) {
+  top <- src_df %>%
+    filter(!!sql(condition)) %>%
+    count(!!sym(column), name = "frequency") %>%
+    transmute(value = !!sql(sprintf("CAST(`%s` AS STRING)", column)), frequency) %>%
+    arrange(desc(frequency), value) %>%
+    head(20) %>%
+    collect()
+  sprintf("%s (%.0f)", top$value, as.numeric(top$frequency))
+}
+
+
+#' Count candidate issues in one pass, optionally grouped by retained survey.
+conversion_counts <- function(src_df, schema, source_types) {
+  targets <- stacking_targets(schema, names(source_types))
+  columns <- intersect(names(targets), names(source_types))
+  aggregates <- list(n_rows = sql("COUNT(*)"))
+  issues <- list()
+  for (column in setdiff(columns, c("countrycode", "year", "survname", "quarter"))) {
+    rule <- conversion_rule(column, source_types[[column]], targets[[column]])
+    if (is.null(rule$invalid) && is.null(rule$non_integral)) next
+    condition <- if (!is.null(rule$invalid)) rule$invalid else rule$non_integral
+    issues[[column]] <- list(condition = condition, invalid = !is.null(rule$invalid))
+    aggregates[[paste0("missing_", column)]] <- sql(sprintf("COUNT_IF(%s)", rule$missing))
+    aggregates[[paste0("affected_", column)]] <- sql(sprintf("COUNT_IF(%s)", condition))
   }
-  
-  # Final column list
-  final_column_names <- c(expected_cols, dynamic_cols)
-  
-  # Identify extra columns that will be ignored
-  extra_cols <- setdiff(src_cols, final_column_names)
-  
-  # Apply transformation
-  aligned_df <- src_df %>%
-    mutate(!!!mutate_exprs) %>%
-    select(any_of(final_column_names))
-  
-  return(list(
-    aligned_df = aligned_df,
-    extra_cols = extra_cols
+
+  counts <- src_df %>% summarise(!!!aggregates, .groups = "drop") %>% collect()
+  list(counts = counts, issues = issues, targets = targets[columns], types = source_types[columns])
+}
+
+
+#' Expand one survey's aggregate counts and fetch examples only for issues.
+conversion_detail <- function(src_df, checks, index = 1L) {
+  counts <- checks$counts[index, ]
+  columns <- names(checks$targets)
+  detail <- tibble::tibble(
+    column_name = columns,
+    source_type = unname(checks$types),
+    target_type = unname(vapply(checks$targets, identity, character(1))),
+    n_rows = as.numeric(counts$n_rows), n_missing_tokens = NA_real_,
+    n_invalid = 0, n_non_integral_in_string = 0,
+    example_values = rep(list(character()), length(columns))
+  )
+  for (column in names(checks$issues)) {
+    i <- match(column, columns)
+    detail$n_missing_tokens[i] <- as.numeric(counts[[paste0("missing_", column)]])
+    affected <- as.numeric(counts[[paste0("affected_", column)]])
+    if (affected == 0) next
+    issue <- checks$issues[[column]]
+    if (issue$invalid) {
+      detail$n_invalid[i] <- affected
+    } else {
+      detail$n_non_integral_in_string[i] <- affected
+    }
+    detail$example_values[[i]] <- conversion_examples(src_df, column, issue$condition)
+  }
+  detail
+}
+
+
+#' Audit a survey before casting, in one aggregate plus one query per issue.
+#'
+#' @param src_df Unmodified per-survey Spark DataFrame.
+#' @param schema Named GLD schema.
+#' @param source_types Named Spark types shared with alignment.
+#' @return One row per present column. Missing counts are computed for
+#'   candidate pairs only. Survey keys supplied by metadata are not converted.
+check_conversions <- function(src_df, schema, source_types = spark_column_types(src_df)) {
+  conversion_detail(src_df, conversion_counts(src_df, schema, source_types))
+}
+
+
+#' Create the append-only diagnostic table even on a run with no issues.
+create_cast_log <- function(sc) {
+  DBI::dbExecute(sc, paste0(
+    "CREATE TABLE IF NOT EXISTS ", CAST_LOG_TABLE, " (
+      logged_at TIMESTAMP, job_run_id STRING, table_name STRING, countrycode STRING,
+      year INT, survname STRING, quarter STRING, column_name STRING, source_type STRING,
+      target_type STRING, issue STRING, n_rows BIGINT, n_missing_tokens BIGINT,
+      n_affected BIGINT, example_values ARRAY<STRING>
+    ) USING DELTA"
   ))
+}
+
+
+#' Report and persist a survey's issues before writing either harmonized table.
+#'
+#' @param sc Spark connection.
+#' @param item Survey metadata from build_update_list().
+#' @param detail Output of check_conversions().
+#' @param job_run_id Databricks job run ID, or NA for a manual run.
+#' @param persist FALSE only prints the issues, without writing to the cast log.
+#' @return Affected columns and counts for the run summary.
+log_conversion_issues <- function(sc, item, detail, job_run_id = NA_character_, persist = TRUE) {
+  issues <- detail %>%
+    filter(n_invalid > 0 | n_non_integral_in_string > 0) %>%
+    mutate(
+      countrycode = item$country, year = item$year, survname = item$survname, quarter = item$quarter,
+      issue = if_else(n_invalid > 0, "invalid_to_null", "non_integral_in_string"),
+      n_affected = n_invalid + n_non_integral_in_string
+    )
+  if (!nrow(issues)) return(issues)
+
+  selects <- vapply(seq_len(nrow(issues)), function(i) {
+    row <- issues[i, ]
+    examples <- row$example_values[[1]]
+    message(sprintf(
+      "CAST-LOG %s %s %s->%s %s=%.0f e.g. %s",
+      item$table_name, row$column_name, row$source_type, row$target_type,
+      if (row$n_invalid > 0) "invalid" else row$issue, row$n_affected,
+      paste(sub("^(.*) (\\([0-9]+\\))$", '"\\1"\\2', examples), collapse = ", ")
+    ))
+    values <- c(
+      vapply(c(job_run_id, item$table_name, item$country), spark_string_sql, character(1)),
+      if (is.na(item$year)) "NULL" else sprintf("%d", item$year),
+      vapply(c(item$survname, item$quarter, row$column_name, row$source_type,
+               row$target_type, row$issue), spark_string_sql, character(1))
+    )
+    sprintf(
+      "SELECT current_timestamp(), %s, %.0f, %.0f, %.0f, array(%s)",
+      paste(values, collapse = ", "), row$n_rows, row$n_missing_tokens, row$n_affected,
+      paste(vapply(examples, spark_string_sql, character(1)), collapse = ", ")
+    )
+  }, character(1))
+  if (persist) {
+    DBI::dbExecute(sc, paste("INSERT INTO", CAST_LOG_TABLE, paste(selects, collapse = " UNION ALL ")))
+  }
+  issues
 }
 
 
@@ -279,6 +507,16 @@ validate_change_detection <- function(change_keys_df) {
   }
 
 
+#' Find existing columns whose physical Spark type differs from the GLD schema.
+schema_type_differences <- function(source_types, schema) {
+  columns <- intersect(names(schema), names(source_types))
+  actual <- source_types[columns]
+  target <- vapply(schema[columns], identity, character(1))
+  tibble::tibble(column_name = columns, source_type = unname(actual), target_type = unname(target)) %>%
+    filter(tolower(sub("Type$", "", source_type)) != target_type)
+}
+
+
 #' Remove records that are about to be re-stacked from an existing harmonized table
 #'
 #' Keeps the standard schema columns plus any dynamic columns (subnatid*,
@@ -290,7 +528,7 @@ validate_change_detection <- function(change_keys_df) {
 #' @param change_keys_df DataFrame with keys to remove
 #' @param expected_cols Character vector of standard schema column names
 #' @return DataFrame without the records to update
-remove_records_to_update <- function(harmonized_df, change_keys_df, expected_cols) {
+keep_existing_records <- function(harmonized_df, change_keys_df, expected_cols) {
   existing_dynamic <- setdiff(
     Filter(is_dynamic_column, colnames(harmonized_df)),
     expected_cols
@@ -301,7 +539,51 @@ remove_records_to_update <- function(harmonized_df, change_keys_df, expected_col
       change_keys_df %>% select(countrycode, year, survname, quarter),
       by = c("countrycode", "year", "survname", "quarter")
     ) %>%
-    select(all_of(c(expected_cols, existing_dynamic)))
+    select(any_of(c(expected_cols, existing_dynamic)))
+}
+
+
+#' Refuse to recast populated columns that may already have lost source data.
+#'
+#' @param kept Rows remaining after removing every survey in this batch.
+#' @param changed Column names with changed physical types.
+guard_schema_changes <- function(kept, changed) {
+  if (!length(changed)) return(invisible(NULL))
+  counts <- setNames(lapply(changed, function(column) {
+    expr(sum(if_else(is.na(!!sym(column)), 0L, 1L), na.rm = TRUE))
+  }), paste0("populated_", changed))
+  by_key <- kept %>%
+    group_by(countrycode, year, survname, quarter) %>%
+    summarise(!!!counts, .groups = "drop") %>%
+    collect()
+  affected <- unlist(lapply(changed, function(column) {
+    rows <- by_key[by_key[[paste0("populated_", column)]] > 0, ]
+    if (!nrow(rows)) return(NULL)
+    sprintf("%s: (%s, %s, %s, %s)", column, rows$countrycode, rows$year, rows$survname, rows$quarter)
+  }))
+  if (length(affected)) {
+    stop(
+      "Non-NULL values remain in columns changing type. Re-stack these surveys from source ",
+      "(tools/set_stacked_version_to_null, or rebuild with ",
+      "tools/rebuild_harmonized) (countrycode, year, survname, quarter):\n",
+      paste(affected, collapse = "\n"), call. = FALSE
+    )
+  }
+}
+
+
+#' Remove re-stacked surveys and align retained rows without losing old codes.
+#'
+#' @param harmonized_df Existing Spark table.
+#' @param change_keys_df Keys of surveys being replaced.
+#' @param schema Named target schema.
+#' @return Retained rows in the new schema, including existing dynamic columns.
+remove_records_to_update <- function(harmonized_df, change_keys_df, schema) {
+  types <- spark_column_types(harmonized_df)
+  kept <- keep_existing_records(harmonized_df, change_keys_df, names(schema))
+  changed <- schema_type_differences(types, schema)
+  guard_schema_changes(kept, changed$column_name)
+  align_dataframe_to_schema(kept, schema, NULL, NULL, NULL, types)$aligned_df
 }
 
 
