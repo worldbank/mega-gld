@@ -294,7 +294,7 @@ conversion_counts <- function(src_df, schema, source_types) {
   columns <- intersect(names(targets), names(source_types))
   aggregates <- list(n_rows = sql("COUNT(*)"))
   issues <- list()
-  for (column in setdiff(columns, c("countrycode", "survname", "quarter"))) {
+  for (column in setdiff(columns, c("countrycode", "year", "survname", "quarter"))) {
     rule <- conversion_rule(column, source_types[[column]], targets[[column]])
     if (is.null(rule$invalid) && is.null(rule$non_integral)) next
     condition <- if (!is.null(rule$invalid)) rule$invalid else rule$non_integral
@@ -368,8 +368,9 @@ create_cast_log <- function(sc) {
 #' @param item Survey metadata from build_update_list().
 #' @param detail Output of check_conversions().
 #' @param job_run_id Databricks job run ID, or NA for a manual run.
+#' @param persist FALSE only prints the issues, without writing to the cast log.
 #' @return Affected columns and counts for the run summary.
-log_conversion_issues <- function(sc, item, detail, job_run_id = NA_character_) {
+log_conversion_issues <- function(sc, item, detail, job_run_id = NA_character_, persist = TRUE) {
   issues <- detail %>%
     filter(n_invalid > 0 | n_non_integral_in_string > 0) %>%
     mutate(
@@ -400,7 +401,9 @@ log_conversion_issues <- function(sc, item, detail, job_run_id = NA_character_) 
       paste(vapply(examples, spark_string_sql, character(1)), collapse = ", ")
     )
   }, character(1))
-  DBI::dbExecute(sc, paste("INSERT INTO", CAST_LOG_TABLE, paste(selects, collapse = " UNION ALL ")))
+  if (persist) {
+    DBI::dbExecute(sc, paste("INSERT INTO", CAST_LOG_TABLE, paste(selects, collapse = " UNION ALL ")))
+  }
   issues
 }
 

@@ -641,6 +641,26 @@ test_that("schema change guard examines only retained rows before normalizing th
 
 # COMMAND ----------
 
+test_that("conversion check ignores source values of keys supplied by metadata", {
+  # Capture the aggregates instead of running them, so no Spark is needed.
+  captured <- NULL
+  rlang::local_bindings(
+    summarise = function(.data, ..., .groups) {
+      captured <<- names(rlang::list2(...))
+      tibble::tibble(n_rows = 1)
+    },
+    .env = environment(conversion_counts)
+  )
+  checks <- conversion_counts(
+    tibble::tibble(), list(countrycode = "string", year = "integer", age = "integer"),
+    c(countrycode = "StringType", year = "StringType", age = "StringType")
+  )
+  expect_equal(names(checks$issues), "age")
+  expect_equal(captured, c("n_rows", "missing_age", "affected_age"))
+})
+
+# COMMAND ----------
+
 # =============================================================================
 # Test cast logging without connecting to production
 # =============================================================================
@@ -666,6 +686,10 @@ test_that("append-only cast log distinguishes invalid values from warnings", {
   expect_match(writes, "INSERT INTO mock_log SELECT current_timestamp(), NULL, 'test'", fixed = TRUE)
   expect_match(writes, "array('O\\'Brien (2)', 'A\\\\B (1)')", fixed = TRUE)
   expect_equal(nrow(log_conversion_issues(NULL, item, detail[3, ])), 0L)
+  expect_length(writes, 1L)
+
+  previewed <- suppressMessages(log_conversion_issues(NULL, item, detail[1:2, ], persist = FALSE))
+  expect_equal(previewed, logged)
   expect_length(writes, 1L)
 })
 

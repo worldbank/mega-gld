@@ -1,6 +1,7 @@
 # Databricks notebook source
-# Inspect source conversions and harmonized types without changing metadata,
-# the cast log or production data. This scans every stacking survey.
+# Inspect source conversions and harmonized types without changing metadata or
+# production data. This scans every stacking survey. Nothing is written unless
+# WRITE_RESULT is TRUE.
 
 # COMMAND ----------
 
@@ -103,7 +104,8 @@ schema_type_audit <- function(sc) {
 
 #' Check retained values before rewriting, including infinities in old DOUBLE
 #' columns. Use the same grouped scan for the post-anti-join row count.
-check_retained_conversions <- function(sc, original, change_keys, schema, table_name, job_run_id) {
+check_retained_conversions <- function(sc, original, change_keys, schema, table_name, job_run_id,
+                                       persist = FALSE) {
   kept <- keep_existing_records(original, change_keys, names(schema))
   checks <- conversion_counts(
     group_by(kept, countrycode, year, survname, quarter), schema, spark_column_types(kept)
@@ -121,14 +123,15 @@ check_retained_conversions <- function(sc, original, change_keys, schema, table_
       sprintf("`%s` <=> %s", column, spark_string_sql(key[[column]]))
     }, character(1))
     survey <- kept %>% filter(!!sql(paste(conditions, collapse = " AND ")))
-    log_conversion_issues(sc, item, conversion_detail(survey, checks, i), job_run_id)
+    log_conversion_issues(sc, item, conversion_detail(survey, checks, i), job_run_id, persist)
   })
   list(n_rows = sum(as.numeric(counts$n_rows)), issues = bind_rows(issues))
 }
 
 # COMMAND ----------
 
-# TRUE replaces the previous audit detail table, including example source values.
+# TRUE replaces the previous audit detail table, including example source values,
+# and appends retained-value issues to the cast log.
 WRITE_RESULT <- FALSE
 
 # COMMAND ----------
@@ -154,12 +157,13 @@ if (is_databricks()) {
 # COMMAND ----------
 
 # Retained-value check, moved from incremental_sync. Checks the rows that the
-# next sync would keep (everything except surveys pending re-stack). Note: like
-# in the job, any issues it finds are written to the cast log (job_run_id NULL).
+# next sync would keep (everything except surveys pending re-stack). Issues are
+# written to the cast log (job_run_id NULL) only when WRITE_RESULT is TRUE.
 if (is_databricks()) {
   change_keys <- identify_changes(tbl(sc, METADATA_TABLE))
-  create_cast_log(sc)
-  retained_all <- check_retained_conversions(sc, tbl(sc, HARMONIZED_ALL), change_keys, get_gld_schema(), HARMONIZED_ALL, NA_character_)
-  retained_ouo <- check_retained_conversions(sc, tbl(sc, HARMONIZED_OFFICIAL), change_keys, get_gld_schema(), HARMONIZED_OFFICIAL, NA_character_)
+  persist <- isTRUE(WRITE_RESULT)
+  if (persist) create_cast_log(sc)
+  retained_all <- check_retained_conversions(sc, tbl(sc, HARMONIZED_ALL), change_keys, get_gld_schema(), HARMONIZED_ALL, NA_character_, persist)
+  retained_ouo <- check_retained_conversions(sc, tbl(sc, HARMONIZED_OFFICIAL), change_keys, get_gld_schema(), HARMONIZED_OFFICIAL, NA_character_, persist)
   display(bind_rows(retained_all$issues, retained_ouo$issues))
 }

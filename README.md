@@ -60,7 +60,7 @@ Changing these destinations does not migrate an existing table. Before running a
 
 #### Updating the stacking schema when the data dictionary changes
 
-Before changing a column type, pause the job. Run [schema_type_audit](tools/schema_type_audit.r) to compare source and harmonized types and review conversion issues. The audit is read-only unless `WRITE_RESULT <- TRUE`, which overwrites `_schema_type_audit`.
+Before changing a column type, pause the job. Run [schema_type_audit](tools/schema_type_audit.r) to compare source and harmonized types and review conversion issues. The audit is read-only unless `WRITE_RESULT <- TRUE`, which overwrites `_schema_type_audit` and appends any retained-value issues to `_stacking_cast_log`.
 
 To re-stack specific surveys, enter their filenames in [set_stacked_version_to_null](tools/set_stacked_version_to_null.r); it sets their `stacked_all_table_version` and `stacked_ouo_table_version` to NULL in `_ingestion_metadata`, and the next sync stacks them again. To rebuild both harmonized tables from scratch, use [rebuild_harmonized](tools/rebuild_harmonized.r): it stacks into `*_staging` tables from a staging copy of the metadata and swaps them in by renaming, leaving the live tables untouched until the swap. Sync stops if a retained survey still has non-NULL data in a column changing type: re-stack the listed surveys from source rather than converting potentially lossy codes.
 

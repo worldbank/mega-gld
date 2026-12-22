@@ -86,8 +86,7 @@ if (!writes_allowed()) message("Preview mode: nothing will be written.")
 # tools/schema_type_audit in this notebook and displays its results: per column,
 # the values stacking would set to NULL, and the type differences of the live
 # harmonized tables. Scans every survey marked for stacking, so it takes a while.
-# Note: its last cell (retained-value check) appends to the cast log if it
-# finds values that a rewrite would lose.
+# Nothing is written while WRITE_RESULT is FALSE in that notebook (the default).
 
 # COMMAND ----------
 
@@ -265,10 +264,11 @@ if (is_databricks()) {
 # to the staging tables already).
 copy_table_settings <- function(from, to) {
   grants <- DBI::dbGetQuery(sc, paste("SHOW GRANTS ON TABLE", from))
+  names(grants) <- tolower(names(grants))
   for (i in seq_len(nrow(grants))) {
     g <- grants[i, ]
-    if (toupper(g$ObjectType) != "TABLE" || toupper(g$ActionType) == "OWN") next
-    run_sql(sprintf("GRANT %s ON TABLE %s TO `%s`", g$ActionType, to, g$Principal))
+    if (toupper(g$objecttype) != "TABLE" || toupper(g$actiontype) == "OWN") next
+    run_sql(sprintf("GRANT %s ON TABLE %s TO `%s`", g$actiontype, to, g$principal))
   }
 
   details <- DBI::dbGetQuery(sc, paste("DESCRIBE TABLE EXTENDED", from))
