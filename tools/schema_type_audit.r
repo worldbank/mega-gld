@@ -47,7 +47,7 @@ metadata_selection <- function(sc, ids) {
     sprintf("filename IN (%s)", sql_value_list(ids))
   }
   rows <- DBI::dbGetQuery(sc, paste(
-    "SELECT filename, table_name, country, year, survey, quarter, classification,",
+    "SELECT filename, table_name, table_version, country, year, survey, quarter, classification,",
     "stacked_all_table_version, stacked_ouo_table_version FROM", METADATA_TABLE,
     "WHERE", condition, "ORDER BY filename"
   ))
@@ -92,7 +92,7 @@ schema_type_audit <- function(sc) {
   print(differences, n = Inf, width = Inf)
   detail <- bind_rows(lapply(seq_len(nrow(rows)), function(i) {
     message(sprintf("Auditing %d/%d: %s", i, nrow(rows), rows$table_name[i]))
-    src <- tbl(sc, paste0(CSC_SCHEMA, ".", rows$table_name[i]))
+    src <- read_source_version(sc, rows[i, ])
     check_conversions(src, schema) %>%
       mutate(filename = rows$filename[i], table_name = rows$table_name[i], .before = 1)
   }))

@@ -145,7 +145,9 @@ else:
         print(f"  Processing: {country} {year} {survey} {quarter}".strip())
 
         try:
-            survey_df = spark.table(tbl_name)
+            # All versions of a survey share one table: read the flagged one,
+            # not the current contents, which may belong to another version.
+            survey_df = spark.read.option("versionAsOf", int(row["table_version"])).table(tbl_name)
             col_names = survey_df.columns
 
             presence = get_presence_flags(survey_df, col_names, ALL_VARS_TO_CHECK)

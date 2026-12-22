@@ -71,7 +71,7 @@ identify_changes <- function(metadata_df) {
 #' Build a list of updates from the change keys DataFrame
 #'
 #' @param change_keys_df DataFrame with tables that need updates
-#' @return List of lists, each containing: table_name, classification, country, year, quarter, survey
+#' @return List of lists, each containing: table_name, classification, country, year, quarter, survey, table_version
 build_update_list <- function(change_keys_df) {
   # Collect the data
   change_data <- change_keys_df %>% collect()
@@ -96,7 +96,8 @@ build_update_list <- function(change_keys_df) {
       country = country,
       year = year,
       survname = survname,
-      quarter = quarter
+      quarter = quarter,
+      table_version = table_version
     )
     
     # Log the action
@@ -122,6 +123,24 @@ spark_string_sql <- function(x) {
   if (is.na(x)) return("NULL")
   x <- gsub("\\", "\\\\", as.character(x), fixed = TRUE)
   paste0("'", gsub("'", "\\'", x, fixed = TRUE), "'")
+}
+
+
+#' Read the exact file version flagged for stacking.
+#'
+#' All versions of a survey share one table, and each ingestion overwrites it.
+#' The current contents may come from another file (e.g. a newer, unclassified
+#' version), so read the Delta version recorded for this file at ingestion.
+#'
+#' @param sc Spark connection.
+#' @param item Survey metadata from build_update_list().
+#' @return Spark DataFrame of that version.
+read_source_version <- function(sc, item) {
+  version <- item$table_version
+  if (length(version) != 1 || is.na(version)) {
+    stop("No table_version in metadata for ", item$table_name, ".", call. = FALSE)
+  }
+  tbl(sc, sql(sprintf("SELECT * FROM %s.%s VERSION AS OF %d", CSC_SCHEMA, item$table_name, as.integer(version))))
 }
 
 

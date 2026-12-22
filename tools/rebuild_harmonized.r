@@ -166,7 +166,7 @@ repeat {
   for (i in seq_along(update_list)) {
     item <- update_list[[i]]
     message(sprintf("Processing %d/%d: %s", i, length(update_list), item$table_name))
-    src_df <- tbl(sc, paste0(CSC_SCHEMA, ".", item$table_name))
+    src_df <- read_source_version(sc, item)
     source_types <- spark_column_types(src_df)
     detail <- check_conversions(src_df, schema, source_types)
     cast_issues[[i]] <- log_conversion_issues(sc, item, detail, RUN_LABEL)

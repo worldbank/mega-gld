@@ -134,7 +134,7 @@ for (i in seq_along(update_list)) {
   t_item <- Sys.time()
   message(sprintf("Processing: %s", tbl_name))
 
-  src_df <- tbl(sc, paste0(CSC_SCHEMA, ".", tbl_name))
+  src_df <- read_source_version(sc, item)
 
   source_types <- spark_column_types(src_df)
   detail <- check_conversions(src_df, schema, source_types)
